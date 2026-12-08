@@ -1,9 +1,9 @@
 api:
-  base: https://domain.tld
-  key: <YOUR API KEY>
+  base: https://lynx.iotopen.se
+  # Supply the key through the LYNX_API_KEY environment variable.
 mqtt:
-  broker: tcp://domain.tld:port
+  broker: ssl://lynx.iotopen.se:8883
   client_id: integration-example
   connection_log: true
 lynx:
-  installation_id: 1
+  installation_id: 0 # Replace with the manager's test installation ID.

@@ -1,59 +1,38 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/IoTOpen/go-lynx"
 	"github.com/eclipse/paho.mqtt.golang"
 	"github.com/spf13/viper"
 	"log"
-	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
-
-var client *lynx.Client
 
 func configure() {
 	viper.SetConfigName("lynx-integration")
 	viper.SetConfigType("yml")
 	viper.AddConfigPath(".")
 
-	viper.SetDefault("api.base", "https://domain.tld")
-	viper.SetDefault("api.key", "secret")
+	viper.SetDefault("api.base", "https://lynx.iotopen.se")
+	if err := viper.BindEnv("api.key", "LYNX_API_KEY"); err != nil {
+		log.Fatal(err)
+	}
 
-	viper.SetDefault("mqtt.broker", "tcp://domain.tld:port")
+	viper.SetDefault("mqtt.broker", "ssl://lynx.iotopen.se:8883")
 	viper.SetDefault("mqtt.client_id", "integration-example")
 	viper.SetDefault("mqtt.connection_log", true)
-	viper.SetDefault("lynx.installation_id", 1)
 
 	if err := viper.ReadInConfig(); err != nil {
-		_ = viper.SafeWriteConfig()
-		log.Fatalln("Config:", err)
+		log.Fatalf("Cannot read configuration (copy lynx-integration.example.yml to lynx-integration.yml): %v", err)
 	}
-}
-
-func lynxClientSetup() {
-	opts := lynx.NewMqttOptions(viper.Sub("mqtt"), nil, nil)
-	client = lynx.NewClient(&lynx.Options{
-		Authenticator: lynx.AuthApiKey{
-			Key: viper.GetString("api.key"),
-		},
-		APIBase:     viper.GetString("api.base"),
-		MqttOptions: opts,
-	})
-
-	for err := client.MQTTConnect(); err != nil; err = client.MQTTConnect() {
-		log.Println("MQTT error connecting:", err)
-		time.Sleep(time.Second * 5)
-	}
-}
-
-func subscribe(fn *lynx.Function, clientID int64) {
-	topic := fmt.Sprintf("%d/%s", clientID, fn.Meta["topic_read"])
-	if token := client.Mqtt.Subscribe(topic, 2, messageHandler); token.WaitTimeout(time.Second) && token.Error() != nil {
-		log.Fatalf("MQTT: Could not subscribe to topic: %s, error: %s", topic, token.Error())
+	if viper.GetString("api.key") == "" || viper.GetInt64("lynx.installation_id") <= 0 {
+		log.Fatal("Set LYNX_API_KEY and a positive lynx.installation_id before starting")
 	}
 }
 
@@ -63,35 +42,88 @@ func messageHandler(_ mqtt.Client, message mqtt.Message) {
 		log.Println("Failed to unmarshal payload:", err)
 		return
 	}
-	log.Printf("%s: %v", time.Unix(m.Timestamp, 0), m.Value)
+	log.Printf("%s: %v", m.Time().UTC().Format(time.RFC3339Nano), m.Value)
 }
 
-func main() {
-	configure()
-	lynxClientSetup()
-
-	installationID := viper.GetInt64("lynx.installation_id")
+func discoverTopic(client *lynx.Client, installationID int64) (string, error) {
 	installation, err := client.GetInstallation(installationID)
 	if err != nil {
-		log.Fatalln("Could not fetch installation:", err)
+		return "", fmt.Errorf("get installation: %w", err)
 	}
 	devices, err := client.GetDevices(installationID, map[string]string{
 		"example.type": "go-lynx",
 	})
 	if err != nil {
-		log.Fatalln("Could not fetch devices:", err)
-	} else if len(devices) == 0 {
-		log.Fatal("No device found")
+		return "", fmt.Errorf("get devices: %w", err)
+	} else if len(devices) != 1 {
+		return "", fmt.Errorf("expected one manager example device, found %d; check the installation and run lynx-example-manager", len(devices))
 	}
 	functions, err := client.GetFunctions(installationID, map[string]string{
 		"device_id":    fmt.Sprintf("%d", devices[0].ID),
 		"example.type": "go-lynx",
 	})
 	if err != nil {
-		log.Fatalln("Could not fetch function:", err)
+		return "", fmt.Errorf("get functions: %w", err)
 	}
-	subscribe(functions[0], installation.ClientID)
-	sigc := make(chan os.Signal)
-	signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
-	<-sigc
+	if len(functions) != 1 {
+		return "", fmt.Errorf("expected one manager example function, found %d; check lynx-example-manager", len(functions))
+	}
+	topic := functions[0].Meta["topic_read"]
+	if strings.TrimSpace(topic) == "" || strings.ContainsAny(topic, "+#\x00") {
+		return "", fmt.Errorf("function has no concrete topic_read")
+	}
+	return fmt.Sprintf("%d/%s", installation.ClientID, topic), nil
+}
+
+func run() error {
+	configure()
+	opts := lynx.Options{APIBase: viper.GetString("api.base"), Authenticator: lynx.AuthApiKey{Key: viper.GetString("api.key")}}
+	topic, err := discoverTopic(lynx.NewClient(&opts), viper.GetInt64("lynx.installation_id"))
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	failures := make(chan error, 1)
+	// Clean sessions need a new subscription after every reconnect.
+	opts.MqttOptions = lynx.NewMqttOptions(viper.Sub("mqtt"), func(c mqtt.Client) {
+		token := c.Subscribe(topic, 2, messageHandler)
+		var err error
+		if !token.WaitTimeout(10 * time.Second) {
+			err = fmt.Errorf("subscription timed out")
+		} else {
+			err = token.Error()
+		}
+		if err != nil {
+			select {
+			case failures <- fmt.Errorf("subscribe to %s: %w", topic, err):
+			default:
+			}
+			return
+		}
+		log.Printf("Listening on %s", topic)
+	}, nil)
+	client := lynx.NewClient(&opts)
+	token := client.Mqtt.Connect()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-token.Done():
+	}
+	if err := token.Error(); err != nil {
+		return fmt.Errorf("connect to MQTT: %w", err)
+	}
+	defer client.MQTTDisconnect()
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-failures:
+		return err
+	}
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
 }
